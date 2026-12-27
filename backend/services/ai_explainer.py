@@ -203,8 +203,29 @@ def _create_gemini_client(api_key: str):
     from google import genai
     from google.genai import types
 
-    timeout_ms = max(5, int(os.getenv("GEMINI_TIMEOUT_SECONDS", "30"))) * 1000
+    timeout_ms = max(5, int(os.getenv("GEMINI_TIMEOUT_SECONDS", "20"))) * 1000
     return genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=timeout_ms))
+
+
+def _generate_with_fallback(client, contents, config=None):
+    primary_model = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
+    models = [primary_model]
+    if "gemini-3.5-flash-lite" not in models:
+        models.append("gemini-3.5-flash-lite")
+
+    last_exc = None
+    for model_name in models:
+        try:
+            kwargs = {"model": model_name, "contents": contents}
+            if config is not None:
+                kwargs["config"] = config
+            return client.models.generate_content(**kwargs)
+        except Exception as exc:
+            last_exc = exc
+            status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+            if status in (400, 401, 403):
+                raise
+    raise last_exc
 
 
 def explain_report(text):
@@ -224,9 +245,9 @@ def explain_report(text):
             "Do not assign status; the server calculates it. Mention uncertainty and that lab ranges vary. Encourage clinician interpretation.\n"
             "REPORT TEXT:\n" + text[:25000]
         )
-        response = client.models.generate_content(
-            model=os.getenv("GEMINI_MODEL", "gemini-3.8-flash"),
-            contents=prompt,
+        response = _generate_with_fallback(
+            client,
+            prompt,
             config={"response_mime_type": "application/json"},
         )
         parsed = json.loads(response.text)
@@ -296,10 +317,7 @@ def answer_question(question, report):
             "If context lacks information, say so. Keep the response under 180 words.\n"
             "REPORT CONTEXT (JSON):\n" + json.dumps(report, ensure_ascii=True)[:12000] + "\nQUESTION:\n" + question[:500]
         )
-        response = client.models.generate_content(
-            model=os.getenv("GEMINI_MODEL", "gemini-3.8-flash"),
-            contents=prompt,
-        )
+        response = _generate_with_fallback(client, prompt)
         return str(response.text or "I could not generate an explanation right now.")[:1600]
     except Exception as exc:
         if _is_rate_limit(exc):

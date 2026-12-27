@@ -89,21 +89,33 @@ def _ocr_with_gemini_vision(prepared: Image.Image) -> str:
 
     buf = io.BytesIO()
     prepared.save(buf, format="PNG")
-    timeout_ms = max(5, int(os.getenv("GEMINI_TIMEOUT_SECONDS", "30"))) * 1000
+    timeout_ms = max(5, int(os.getenv("GEMINI_TIMEOUT_SECONDS", "20"))) * 1000
     client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=timeout_ms))
     prompt = (
         "Transcribe all legible text, test names, numeric values, units, and reference ranges visible in this medical laboratory report image verbatim. "
         "Preserve row alignment as plain text. Do not invent, guess, or alter any numbers or units. "
         "If nothing is readable, return an empty string."
     )
-    response = client.models.generate_content(
-        model=os.getenv("GEMINI_MODEL", "gemini-3.8-flash"),
-        contents=[
-            types.Part.from_bytes(data=buf.getvalue(), mime_type="image/png"),
-            prompt,
-        ],
-    )
-    return (response.text or "").strip()
+    contents = [
+        types.Part.from_bytes(data=buf.getvalue(), mime_type="image/png"),
+        prompt,
+    ]
+    primary_model = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
+    models_to_try = [primary_model]
+    if "gemini-3.5-flash-lite" not in models_to_try:
+        models_to_try.append("gemini-3.5-flash-lite")
+
+    last_exc = None
+    for model_name in models_to_try:
+        try:
+            response = client.models.generate_content(model=model_name, contents=contents)
+            return (response.text or "").strip()
+        except Exception as exc:
+            last_exc = exc
+
+    raise OCRUnavailableError(
+        "Server AI OCR is temporarily unavailable. Please retry or allow browser OCR fallback."
+    ) from last_exc
 
 
 def _ocr_text(image: Image.Image) -> str:
