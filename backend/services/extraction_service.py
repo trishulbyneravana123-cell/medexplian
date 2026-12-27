@@ -1,33 +1,132 @@
 import io
+import os
+import shutil
 import fitz  # PyMuPDF
 import pytesseract
 from PIL import Image, ImageOps, UnidentifiedImageError
 
+MAX_PDF_PAGES = max(1, int(os.getenv("MAX_PDF_PAGES", "20")))
+OCR_TIMEOUT_SECONDS = max(5, int(os.getenv("OCR_TIMEOUT_SECONDS", "25")))
+MAX_IMAGE_DIMENSION = 2400
 
-def _ocr_text(image):
-    """Normalize scans for OCR without changing numeric content intentionally."""
-    prepared = ImageOps.autocontrast(ImageOps.grayscale(image))
-    longest = max(prepared.size)
+
+class OCRUnavailableError(ValueError):
+    """Raised when neither local Tesseract nor Gemini Vision OCR is available."""
+
+
+def _resolve_tesseract_cmd() -> str | None:
+    """Locate the Tesseract executable cross-platform if installed."""
+    configured = os.getenv("TESSERACT_CMD", "").strip()
+    if configured and os.path.exists(configured):
+        return configured
+
+    found = shutil.which("tesseract")
+    if found:
+        return found
+
+    if os.name == "nt":
+        windows_default = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+        if os.path.exists(windows_default):
+            return windows_default
+
+    return None
+
+
+def is_tesseract_available() -> bool:
+    """Return True if a Tesseract binary can be invoked."""
+    return _resolve_tesseract_cmd() is not None
+
+
+def _prepare_image(image: Image.Image) -> Image.Image:
+    """Fix EXIF orientation and normalize grayscale/contrast safely for OCR."""
+    oriented = ImageOps.exif_transpose(image)
+    if oriented.mode not in {"RGB", "L"}:
+        oriented = oriented.convert("RGB")
+    prepared = ImageOps.autocontrast(ImageOps.grayscale(oriented))
+
+    longest = max(prepared.size) if prepared.size else 0
     if longest and longest < 1800:
-        scale = min(2, 1800 / longest)
-        prepared = prepared.resize((round(prepared.width * scale), round(prepared.height * scale)))
-    return pytesseract.image_to_string(prepared, config="--psm 6").strip()
+        scale = min(2.0, 1800 / longest)
+        prepared = prepared.resize(
+            (max(1, round(prepared.width * scale)), max(1, round(prepared.height * scale))),
+            Image.Resampling.LANCZOS,
+        )
+    elif longest > MAX_IMAGE_DIMENSION:
+        scale = MAX_IMAGE_DIMENSION / longest
+        prepared = prepared.resize(
+            (max(1, round(prepared.width * scale)), max(1, round(prepared.height * scale))),
+            Image.Resampling.LANCZOS,
+        )
+    return prepared
+
+
+def _ocr_with_tesseract(prepared: Image.Image) -> str:
+    cmd = _resolve_tesseract_cmd()
+    if not cmd:
+        raise pytesseract.TesseractNotFoundError()
+    pytesseract.pytesseract.tesseract_cmd = cmd
+    try:
+        return pytesseract.image_to_string(
+            prepared,
+            config="--psm 6",
+            timeout=OCR_TIMEOUT_SECONDS,
+        ).strip()
+    except RuntimeError as exc:
+        raise ValueError("OCR timed out while reading the document. Try a smaller or clearer image.") from exc
+
+
+def _ocr_with_gemini_vision(prepared: Image.Image) -> str:
+    """Fallback OCR via Gemini Vision when Tesseract binary is unavailable (e.g. serverless)."""
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise OCRUnavailableError(
+            "OCR is unavailable in this environment because Tesseract is not installed and GEMINI_API_KEY is not configured. "
+            "Upload a digital PDF with selectable text or configure GEMINI_API_KEY."
+        )
+
+    from google import genai
+    from google.genai import types
+
+    buf = io.BytesIO()
+    prepared.save(buf, format="PNG")
+    timeout_ms = max(5, int(os.getenv("GEMINI_TIMEOUT_SECONDS", "30"))) * 1000
+    client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=timeout_ms))
+    prompt = (
+        "Transcribe all legible text, test names, numeric values, units, and reference ranges visible in this medical laboratory report image verbatim. "
+        "Preserve row alignment as plain text. Do not invent, guess, or alter any numbers or units. "
+        "If nothing is readable, return an empty string."
+    )
+    response = client.models.generate_content(
+        model=os.getenv("GEMINI_MODEL", "gemini-3.8-flash"),
+        contents=[
+            types.Part.from_bytes(data=buf.getvalue(), mime_type="image/png"),
+            prompt,
+        ],
+    )
+    return (response.text or "").strip()
+
+
+def _ocr_text(image: Image.Image) -> str:
+    """Extract text from an image using Tesseract when available, or Gemini Vision fallback."""
+    prepared = _prepare_image(image)
+    if is_tesseract_available():
+        return _ocr_with_tesseract(prepared)
+    return _ocr_with_gemini_vision(prepared)
 
 
 def extract_text_from_image(file_path: str) -> str:
-    """Extract text from a JPG or PNG image using Tesseract OCR."""
+    """Extract text from a JPG, JPEG, PNG, or WEBP image."""
     try:
         with Image.open(file_path) as img:
-            # Copy before closing the source; OCR uses grayscale/autocontrast normalization.
             return _ocr_text(img.copy())
-    except UnidentifiedImageError as exc:
+    except (UnidentifiedImageError, OSError) as exc:
         raise ValueError("The uploaded image file is corrupted or unreadable.") from exc
 
 
 def extract_text_from_pdf(file_path: str) -> str:
     """
-    Extract text from a PDF using PyMuPDF.
-    Falls back to Tesseract OCR on rendered pages if the PDF is scanned (image-only).
+    Extract embedded text from a PDF using PyMuPDF, preserving page order.
+    Falls back to OCR on rendered pages when a page is scanned (image-only).
     """
     try:
         doc = fitz.open(file_path)
@@ -36,13 +135,15 @@ def extract_text_from_pdf(file_path: str) -> str:
 
     extracted_pages = []
     try:
+        if len(doc) > MAX_PDF_PAGES:
+            raise ValueError(f"PDF exceeds the {MAX_PDF_PAGES}-page limit.")
+
         for page in doc:
             page_text = page.get_text("text").strip()
             if page_text:
                 extracted_pages.append(page_text)
             else:
-                # Fallback to OCR for scanned/image-based PDF pages
-                pix = page.get_pixmap(dpi=220)
+                pix = page.get_pixmap(dpi=200)
                 img_bytes = pix.tobytes("png")
                 with Image.open(io.BytesIO(img_bytes)) as img:
                     ocr_text = _ocr_text(img)
@@ -59,7 +160,7 @@ def extract_text(file_path: str, extension: str) -> str:
     try:
         if extension == "pdf":
             text = extract_text_from_pdf(file_path)
-        elif extension in {"jpg", "jpeg", "png"}:
+        elif extension in {"jpg", "jpeg", "png", "webp"}:
             text = extract_text_from_image(file_path)
         else:
             raise ValueError(f"Unsupported file extension: {extension}")
@@ -69,7 +170,7 @@ def extract_text(file_path: str, extension: str) -> str:
     if not text:
         raise ValueError(
             "No readable text could be extracted from the document. "
-            "Please ensure the file is clear and contains text."
+            "Please ensure the file is clear and contains readable text."
         )
 
     return text

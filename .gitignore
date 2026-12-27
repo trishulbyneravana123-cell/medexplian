@@ -12,3 +12,6 @@ dist/
 
 # Uploads / Temp
 backend/uploads/
+
+.vercel
+.env*
